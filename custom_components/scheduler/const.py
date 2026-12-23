@@ -39,6 +39,8 @@ MATCH_TYPE_BELOW = "below"
 MATCH_TYPE_ABOVE = "above"
 
 ATTR_TRACK_CONDITIONS = "track_conditions"
+ATTR_ELSE_ACTIONS = "else_actions"
+ATTR_CONDITION_DELAY = "condition_delay"
 
 ATTR_REPEAT_TYPE = "repeat_type"
 REPEAT_TYPE_REPEAT = "repeat"
@@ -149,9 +151,13 @@ TIMESLOT_SCHEMA = vol.Schema(
             ]
         ),
         vol.Optional(ATTR_TRACK_CONDITIONS): cv.boolean,
+        vol.Optional(ATTR_CONDITION_DELAY): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=86400)
+        ),
         vol.Required(ATTR_ACTIONS): vol.All(
             cv.ensure_list, vol.Length(min=1), [ACTION_SCHEMA]
         ),
+        vol.Optional(ATTR_ELSE_ACTIONS): vol.All(cv.ensure_list, [ACTION_SCHEMA]),
     }
 )
 

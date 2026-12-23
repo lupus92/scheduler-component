@@ -51,6 +51,8 @@ class TimeslotEntry:
     condition_type = attr.ib(type=str, default=None)
     track_conditions = attr.ib(type=bool, default=False)
     actions = attr.ib(type=[ActionEntry], default=[])
+    else_actions = attr.ib(type=[ActionEntry], default=[])
+    condition_delay = attr.ib(type=int, default=0)
 
 
 @attr.s(slots=True, frozen=True)
@@ -90,6 +92,13 @@ def parse_schedule_data(data: dict):
                 for action in item[const.ATTR_ACTIONS]:
                     actions.append(ActionEntry(**action))
                 timeslot = attr.evolve(timeslot, **{const.ATTR_ACTIONS: actions})
+            if const.ATTR_ELSE_ACTIONS in item and item[const.ATTR_ELSE_ACTIONS]:
+                else_actions = [
+                    ActionEntry(**action) for action in item[const.ATTR_ELSE_ACTIONS]
+                ]
+                timeslot = attr.evolve(
+                    timeslot, **{const.ATTR_ELSE_ACTIONS: else_actions}
+                )
             timeslots.append(timeslot)
         data[const.ATTR_TIMESLOTS] = timeslots
     return data
@@ -100,7 +109,9 @@ def replace_entity_id(timeslots: list, old_entity_id: str, new_entity_id: str) -
     references = [
         item
         for timeslot in timeslots
-        for item in timeslot[const.ATTR_ACTIONS] + timeslot[CONF_CONDITIONS]
+        for item in timeslot[const.ATTR_ACTIONS]
+        + timeslot.get(const.ATTR_ELSE_ACTIONS, [])
+        + timeslot[CONF_CONDITIONS]
         if item[ATTR_ENTITY_ID] == old_entity_id
     ]
     for reference in references:
@@ -247,6 +258,13 @@ class ScheduleStorage:
                 if slot.actions:
                     for action in slot.actions:
                         timeslot[const.ATTR_ACTIONS].append(attr.asdict(action))
+                # optional keys are only stored when used, so older versions can still load the file
+                if slot.else_actions:
+                    timeslot[const.ATTR_ELSE_ACTIONS] = [
+                        attr.asdict(action) for action in slot.else_actions
+                    ]
+                if slot.condition_delay:
+                    timeslot[const.ATTR_CONDITION_DELAY] = slot.condition_delay
                 item[const.ATTR_TIMESLOTS].append(timeslot)
             store_data["schedules"].append(item)
 

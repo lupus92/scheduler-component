@@ -156,6 +156,8 @@ A timeslot defines the timepoints on which a schedule is triggered, together wit
 | `condition_type`   | string  | optional          | Logic to apply when validating multiple conditions                                    | Valid values are:<ul><li>`and`: All conditions must be met</li><li>`or`: One or more of the conditions must be met</li></ul>                                          |
 | `track_conditions` | boolean | optional          | Watch condition entities for changes, repeat the actions once conditions become valid |                                                                                                                                                                       |
 | `actions`          | list    | required          | Actions to execute when the `start` time is reached.                                  | See [Action](#action) for more info.                                                                                                                                  |
+| `else_actions`     | list    | optional          | Alternative actions to execute when the conditions are not met                        | See [Action](#action) for more info.<br>With `track_conditions` the actions and the alternative actions are executed each time the result of the conditions changes while the timeslot is active. |
+| `condition_delay`  | integer | optional          | Seconds a changed condition must keep its state before it is evaluated                | Only used with `track_conditions`. Default `0` (evaluate immediately).                                                                                               |
 
 **Note**:
 

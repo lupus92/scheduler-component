@@ -289,8 +289,14 @@ class ActionHandler:
 
         conditions = data[CONF_CONDITIONS]
         actions = [e for x in data[const.ATTR_ACTIONS] for e in parse_service_call(x)]
+        else_actions = [
+            e
+            for x in data.get(const.ATTR_ELSE_ACTIONS) or []
+            for e in parse_service_call(x)
+        ]
         condition_type = data[const.ATTR_CONDITION_TYPE]
         track_conditions = data[const.ATTR_TRACK_CONDITIONS]
+        condition_delay = data.get(const.ATTR_CONDITION_DELAY) or 0
         source = None
         if const.ATTR_START in data:
             source = "timeslot at {}".format(data[const.ATTR_START])
@@ -303,7 +309,7 @@ class ActionHandler:
         )
 
         # create an ActionQueue object per targeted entity (such that the tasks are handled independently)
-        for action in actions:
+        def get_queue(action: dict):
             entity = action[ATTR_ENTITY_ID] if ATTR_ENTITY_ID in action else "none"
 
             if entity not in self._queues:
@@ -314,9 +320,16 @@ class ActionHandler:
                     condition_type,
                     track_conditions,
                     execution,
+                    has_else=bool(else_actions),
+                    condition_delay=condition_delay,
                 )
+            return self._queues[entity]
 
-            self._queues[entity].add_action(action)
+        for action in actions:
+            get_queue(action).add_action(action)
+
+        for action in else_actions:
+            get_queue(action).add_action(action, alternative=True)
 
         for queue in self._queues.copy().values():
             await queue.async_start(skip_initial_execution)
@@ -380,6 +393,8 @@ class ActionQueue:
         condition_type: str,
         track_conditions: bool,
         execution: ActionExecution,
+        has_else: bool = False,
+        condition_delay: int = 0,
     ):
         """create a new action queue"""
         self.hass = hass
@@ -396,6 +411,13 @@ class ActionQueue:
         self._track_conditions = track_conditions
         self._wait_for_available = True
         self._execution = execution
+        # alternative actions, executed while the conditions are not met
+        self._else_queue = []
+        self._has_else = has_else
+        # branch that was executed last (True: actions, False: alternative actions)
+        self._active_branch = None
+        self._condition_delay = condition_delay
+        self._delay_timer = None
 
         for condition in conditions:
             if (
@@ -404,7 +426,7 @@ class ActionQueue:
             ):
                 self._condition_entities.append(condition[ATTR_ENTITY_ID])
 
-    def add_action(self, action: dict):
+    def add_action(self, action: dict, alternative: bool = False):
         """add an action to the queue"""
         if (
             ATTR_ENTITY_ID in action
@@ -413,7 +435,10 @@ class ActionQueue:
         ):
             self._action_entities.append(action[ATTR_ENTITY_ID])
 
-        self._queue.append(action)
+        if alternative:
+            self._else_queue.append(action)
+        else:
+            self._queue.append(action)
 
     async def async_start(self, skip_initial_execution):
         """start execution of the actions in the queue"""
@@ -427,13 +452,6 @@ class ActionQueue:
 
             if old_state == new_state:
                 # no change
-                return
-
-            if self.queue_busy:
-                return
-
-            if entity not in self._condition_entities and not self._wait_for_available:
-                # only watch until entity becomes available in the action entities
                 return
 
             if (
@@ -451,12 +469,53 @@ class ActionQueue:
                     # ignore if state change has no effect on condition rules
                     return
 
+            if (
+                entity in self._condition_entities
+                and self._condition_delay
+                and self._track_conditions
+                and not self._wait_for_available
+            ):
+                # condition must keep its new state for the delay before it is evaluated
+                if self._delay_timer:
+                    self._delay_timer()
+                self._delay_timer = async_call_later(
+                    self.hass, self._condition_delay, async_delay_finished
+                )
+                _LOGGER.debug(
+                    "[{}]: State of {} has changed, re-evaluating actions in {} seconds".format(
+                        self.id, entity, self._condition_delay
+                    )
+                )
+                return
+
+            if self.queue_busy:
+                return
+
+            if entity not in self._condition_entities and not self._wait_for_available:
+                # only watch until entity becomes available in the action entities
+                return
+
             _LOGGER.debug(
                 "[{}]: State of {} has changed, re-evaluating actions".format(
                     self.id, entity
                 )
             )
             await self.async_process_queue()
+
+        @callback
+        async def async_delay_finished(_now):
+            """condition delay has passed, re-evaluate the conditions"""
+            self._delay_timer = None
+            await self.async_process_queue()
+
+        if (
+            skip_initial_execution
+            and self._has_else
+            and self._track_conditions
+            and len(self._conditions)
+        ):
+            # the conditions may have changed while HA was stopped, apply the matching actions
+            skip_initial_execution = False
 
         watched_entities = list(set(self._condition_entities + self._action_entities))
         if len(watched_entities):
@@ -486,6 +545,10 @@ class ActionQueue:
             self._timer()
         self._timer = None
 
+        if self._delay_timer:
+            self._delay_timer()
+        self._delay_timer = None
+
         while len(self._listeners):
             self._listeners.pop()()
 
@@ -495,13 +558,15 @@ class ActionQueue:
 
     def is_finished(self):
         """check whether all queue items are finished"""
-        return len(self._queue) == 0
+        return len(self._queue) == 0 and len(self._else_queue) == 0
 
     def is_available(self):
         """check if all actions and entities involved in the task are available"""
 
         # check actions
-        required_actions = [action[CONF_ACTION] for action in self._queue]
+        required_actions = [
+            action[CONF_ACTION] for action in self._queue + self._else_queue
+        ]
         failed_action = next(
             (x for x in required_actions if not action_is_available(self.hass, x)),
             None,
@@ -544,39 +609,100 @@ class ActionQueue:
 
         self.queue_busy = True
 
-        # verify conditions
-        conditions_passed = (
-            (
-                all(validate_condition(self.hass, item) for item in self._conditions)
-                if self._condition_type == const.CONDITION_TYPE_AND
-                else any(
-                    validate_condition(self.hass, item) for item in self._conditions
-                )
-            )
-            if len(self._conditions)
-            else True
-        )
+        while True:
+            # verify conditions
+            conditions_passed = self.conditions_passed()
 
-        if not conditions_passed and len(self._queue):
-            _LOGGER.debug(
-                "[{}]: Conditions have failed, skipping execution of actions".format(
-                    self.id
-                )
-            )
-            if self._track_conditions:
-                # postpone tasks
-                self.queue_busy = False
+            if not self._has_else:
+                self._active_branch = conditions_passed
+            elif task_idx == 0:
+                if self._track_conditions and conditions_passed == self._active_branch:
+                    _LOGGER.debug(
+                        "[{}]: Result of conditions is unchanged, nothing to do".format(
+                            self.id
+                        )
+                    )
+                    self.queue_busy = False
+                    return
+                self._active_branch = conditions_passed
+            elif self._track_conditions and conditions_passed != self._active_branch:
+                # conditions have changed while waiting, switch to the other actions
+                self._active_branch = conditions_passed
+                task_idx = 0
+
+            if not self._active_branch:
+                if len(self._else_queue):
+                    _LOGGER.debug(
+                        "[{}]: Conditions have failed, executing alternative actions".format(
+                            self.id
+                        )
+                    )
+                elif len(self._queue):
+                    _LOGGER.debug(
+                        "[{}]: Conditions have failed, skipping execution of actions".format(
+                            self.id
+                        )
+                    )
+                    if self._track_conditions:
+                        # postpone tasks
+                        self.queue_busy = False
+                        return
+
+                    else:
+                        # abort all items in queue
+                        while len(self._queue):
+                            self._queue.pop()
+
+            queue = self._queue if self._active_branch else self._else_queue
+            finished = await self._async_run_tasks(queue, task_idx)
+            if not finished:
+                # waiting for a delay or state change, the queue is continued later
                 return
 
-            else:
-                # abort all items in queue
-                while len(self._queue):
-                    self._queue.pop()
+            if (
+                self._has_else
+                and self._track_conditions
+                and len(self._conditions)
+                and self.is_available()
+                and self.conditions_passed() != self._active_branch
+            ):
+                _LOGGER.debug(
+                    "[{}]: Conditions have changed during execution, re-evaluating actions".format(
+                        self.id
+                    )
+                )
+                task_idx = 0
+                continue
+            break
 
-        skip_task = False
+        self.queue_busy = False
 
-        while task_idx < len(self._queue):
-            task = self._queue[task_idx]
+        if not self._track_conditions or not len(self._conditions):
+            while len(self._queue):
+                self._queue.pop()
+            while len(self._else_queue):
+                self._else_queue.pop()
+
+            async_dispatcher_send(self.hass, "action_queue_finished", self.id)
+        else:
+            _LOGGER.debug(
+                "[{}]: Done for now, Waiting for conditions to change".format(self.id)
+            )
+
+    def conditions_passed(self):
+        """evaluate the conditions against the current state"""
+        if not len(self._conditions):
+            return True
+        if self._condition_type == const.CONDITION_TYPE_AND:
+            return all(validate_condition(self.hass, item) for item in self._conditions)
+        return any(validate_condition(self.hass, item) for item in self._conditions)
+
+    async def _async_run_tasks(self, queue: list, task_idx: int):
+        """execute the tasks of a queue, return False if execution is postponed"""
+        skip_action = False
+
+        while task_idx < len(queue):
+            task = queue[task_idx]
 
             if task[CONF_ACTION] in [ACTION_WAIT, ACTION_WAIT_STATE_CHANGE]:
                 if skip_action:
@@ -655,7 +781,7 @@ class ActionQueue:
                     self._state_update_listener = async_track_state_change_event(
                         self.hass, task[ATTR_ENTITY_ID], async_entity_changed
                     )
-                return
+                return False
 
             if ATTR_ENTITY_ID in task:
                 _LOGGER.debug(
@@ -680,14 +806,4 @@ class ActionQueue:
                 )
             task_idx = task_idx + 1
 
-        self.queue_busy = False
-
-        if not self._track_conditions or not len(self._conditions):
-            while len(self._queue):
-                self._queue.pop()
-
-            async_dispatcher_send(self.hass, "action_queue_finished", self.id)
-        else:
-            _LOGGER.debug(
-                "[{}]: Done for now, Waiting for conditions to change".format(self.id)
-            )
+        return True
