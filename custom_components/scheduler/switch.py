@@ -372,7 +372,9 @@ class ScheduleEntity(ToggleEntity):
         if not self.schedule:
             return
         for timeslot in self.schedule[const.ATTR_TIMESLOTS]:
-            for action in timeslot[const.ATTR_ACTIONS]:
+            for action in timeslot[const.ATTR_ACTIONS] + timeslot.get(
+                const.ATTR_ELSE_ACTIONS, []
+            ):
                 if action[ATTR_ENTITY_ID] and action[ATTR_ENTITY_ID] not in entities:
                     entities.append(action[ATTR_ENTITY_ID])
 

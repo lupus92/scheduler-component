@@ -320,6 +320,66 @@ async def test_switch_during_wait_of_climate_actions(hass):
         assert timers.active() == []
 
 
+async def _climate_setup(hass):
+    calls = []
+    climate = "climate.test"
+
+    async def record(call):
+        calls.append((call.service, dict(call.data)))
+
+    hass.services.async_register("climate", "set_hvac_mode", record)
+    hass.services.async_register("climate", "set_temperature", record)
+    hass.states.async_set(climate, "off", {"temperature": 20})
+    slot = _timeslot([_action("climate.set_temperature", climate, hvac_mode="off")])
+    slot[const.ATTR_ACTIONS] = [
+        _action("climate.set_temperature", climate, hvac_mode="heat", temperature=22)
+    ]
+    return calls, climate, slot
+
+
+async def test_branch_interrupted_by_unavailable_condition_is_restarted(hass):
+    """A branch that could not finish is executed again once possible."""
+    calls, climate, slot = await _climate_setup(hass)
+    await _set(hass, SENSOR, "100")
+    timers = FakeTimers()
+    with patch(
+        "custom_components.scheduler.actions.async_call_later", timers.call_later
+    ):
+        await _start(hass, slot)
+        assert [c[0] for c in calls] == ["set_hvac_mode"]
+
+        await _set(hass, SENSOR, "unavailable")
+        await _set(hass, climate, "heat", {"temperature": 20})
+        assert [c[0] for c in calls] == ["set_hvac_mode"]
+
+        await _set(hass, SENSOR, "120")
+        assert [c[0] for c in calls] == ["set_hvac_mode", "set_temperature"]
+        assert calls[-1][1]["temperature"] == 22
+
+
+async def test_condition_delay_applies_during_wait(hass):
+    """A condition change during a wait still has to persist for the delay."""
+    calls, climate, slot = await _climate_setup(hass)
+    slot[const.ATTR_CONDITION_DELAY] = 600
+    await _set(hass, SENSOR, "100")
+    timers = FakeTimers()
+    with patch(
+        "custom_components.scheduler.actions.async_call_later", timers.call_later
+    ):
+        await _start(hass, slot)
+        assert [c[0] for c in calls] == ["set_hvac_mode"]
+
+        await _set(hass, SENSOR, "1000")
+        assert sorted(e["delay"] for e in timers.active()) == [50, 600]
+
+        await _set(hass, climate, "heat", {"temperature": 20})
+        assert [c[0] for c in calls] == ["set_hvac_mode", "set_temperature"]
+
+        await timers.fire_all(hass)
+        assert [c[0] for c in calls] == ["set_hvac_mode", "set_temperature", "set_hvac_mode"]
+        assert calls[-1][1]["hvac_mode"] == "off"
+
+
 def test_store_keeps_optional_fields_out_of_legacy_timeslots(hass):
     """Timeslots without the new fields are saved exactly as before."""
     storage = ScheduleStorage(hass)

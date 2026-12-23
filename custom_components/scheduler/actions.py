@@ -416,6 +416,7 @@ class ActionQueue:
         self._has_else = has_else
         # branch that was executed last (True: actions, False: alternative actions)
         self._active_branch = None
+        self._branch_completed = False
         self._condition_delay = condition_delay
         self._delay_timer = None
 
@@ -616,7 +617,11 @@ class ActionQueue:
             if not self._has_else:
                 self._active_branch = conditions_passed
             elif task_idx == 0:
-                if self._track_conditions and conditions_passed == self._active_branch:
+                if (
+                    self._track_conditions
+                    and conditions_passed == self._active_branch
+                    and self._branch_completed
+                ):
                     _LOGGER.debug(
                         "[{}]: Result of conditions is unchanged, nothing to do".format(
                             self.id
@@ -625,10 +630,17 @@ class ActionQueue:
                     self.queue_busy = False
                     return
                 self._active_branch = conditions_passed
-            elif self._track_conditions and conditions_passed != self._active_branch:
+            elif (
+                self._track_conditions
+                and conditions_passed != self._active_branch
+                and not self._delay_timer
+            ):
                 # conditions have changed while waiting, switch to the other actions
                 self._active_branch = conditions_passed
                 task_idx = 0
+
+            # a branch that is interrupted (e.g. by unavailable entities) is restarted on the next evaluation
+            self._branch_completed = False
 
             if not self._active_branch:
                 if len(self._else_queue):
@@ -645,6 +657,7 @@ class ActionQueue:
                     )
                     if self._track_conditions:
                         # postpone tasks
+                        self._branch_completed = True
                         self.queue_busy = False
                         return
 
@@ -658,11 +671,13 @@ class ActionQueue:
             if not finished:
                 # waiting for a delay or state change, the queue is continued later
                 return
+            self._branch_completed = True
 
             if (
                 self._has_else
                 and self._track_conditions
                 and len(self._conditions)
+                and not self._delay_timer
                 and self.is_available()
                 and self.conditions_passed() != self._active_branch
             ):
